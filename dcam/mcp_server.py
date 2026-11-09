@@ -105,12 +105,12 @@ def dcam_fetch_file(file_path: str, start_line: int, end_line: int) -> str:
 
 @mcp.tool()
 def dcam_project_memory(query: Optional[str] = None, limit: int = 10, max_chars: int = 4000,
-                        topic: Optional[str] = None, scope: Optional[str] = None) -> str:
-    """Get all project memories that persist across sessions.
-    Included when the caller's integration requests project context."""
-    ctx = _store.get_session_context(query=query, limit=limit, max_chars=max_chars,
+                        topic: Optional[str] = None, scope: Optional[str] = None,
+                        session_id: Optional[str] = None) -> str:
+    """Get selected task/session context; never load the entire project archive."""
+    ctx = _store.get_session_context(session_id, query=query, limit=limit, max_chars=max_chars,
                                      topic=topic, scope=scope)
-    return ctx if ctx else "No project memories stored."
+    return ctx if ctx else "No matching context. Select a session or search and recall relevant memories."
 
 
 @mcp.tool()
