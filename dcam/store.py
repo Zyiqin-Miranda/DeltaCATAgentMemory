@@ -164,6 +164,7 @@ class DeltaStore:
         from dcam.project import discover_root, is_project_root
         self.namespace = namespace
         self.catalog_backend = catalog_backend
+        self.search_backend = search_backend
         self.branch = branch
         self._counters: Dict[str, int] = {}
         self.storage_root = discover_root(storage_root)
@@ -177,7 +178,10 @@ class DeltaStore:
     @staticmethod
     def _init_catalog(backend: str, branch: str, storage_root,
                       is_project_mode: bool):
-        if backend == "deltacat":
+        if backend == "sqlite":
+            from dcam.sqlite_catalog import SQLiteCatalog
+            return SQLiteCatalog(storage_root)
+        elif backend == "deltacat":
             try:
                 from dcam.deltacat_catalog import DeltaCatCatalog
                 return DeltaCatCatalog()
@@ -203,6 +207,8 @@ class DeltaStore:
 
     def _sync_counters(self):
         """Sync ID counters from existing table data to avoid collisions."""
+        if self.catalog_backend == "sqlite":
+            return  # SQLite allocates IDs transactionally, without startup scans.
         for table, col in [("memories", "id"), ("chat_messages", "id"),
                            ("compact_chunks", "chunk_id"),
                            ("decisions", "id"), ("lessons", "id"),
@@ -226,6 +232,8 @@ class DeltaStore:
                 self.catalog.create_table(self.namespace, name, schema)
 
     def _next_id(self, table: str) -> int:
+        if getattr(self, "catalog_backend", None) == "sqlite":
+            return self.catalog.next_id(self.namespace, table)
         if table not in self._counters:
             self._counters[table] = 1
         val = self._counters[table]
@@ -237,6 +245,10 @@ class DeltaStore:
 
     def _write_table(self, name: str, table: pa.Table, append: bool = False,
                      partition_col: Optional[str] = None):
+        if self.catalog_backend == "sqlite" and name == "memories":
+            # Materialize stable handles and current defaults when importing
+            # older Arrow schemas, including colliding legacy integer IDs.
+            table = self._memories_to_table(self._decode_memories(table))
         kwargs = {"append": append}
         if partition_col:
             kwargs["partition_col"] = partition_col
@@ -249,7 +261,9 @@ class DeltaStore:
     # --- Memory ---
 
     def read_memories(self) -> List[Memory]:
-        t = self._read_table("memories")
+        return self._decode_memories(self._read_table("memories"))
+
+    def _decode_memories(self, t) -> List[Memory]:
         if not t:
             return []
         mems = []
@@ -303,6 +317,10 @@ class DeltaStore:
     def write_memories(self, mems: List[Memory]):
         if not mems:
             return
+        self._write_table("memories", self._memories_to_table(mems))
+
+    @staticmethod
+    def _memories_to_table(mems):
         data = {
             "id": [m.id for m in mems], "type": [m.type.value for m in mems],
             "name": [m.name for m in mems],
@@ -324,7 +342,19 @@ class DeltaStore:
             "revision": [m.revision for m in mems],
             "history_json": [json.dumps(m.history) for m in mems],
         }
-        self._write_table("memories", pa.Table.from_pydict(data, schema=MEMORY_SCHEMA))
+        return pa.Table.from_pydict(data, schema=MEMORY_SCHEMA)
+
+    def _persist_memory(self, memory, memories):
+        if self.catalog_backend == "sqlite":
+            self.catalog.upsert_memory(self.namespace, self._memories_to_table([memory]))
+        else:
+            self.write_memories(memories)
+
+    def _memory_presentation_context(self, memories):
+        if self.catalog_backend != "sqlite":
+            return self.read_memories()
+        related = self._decode_memories(self.catalog.related_rows(self.namespace, memories))
+        return list({m.memory_uid: m for m in [*memories, *related]}.values())
 
     # --- Chat Messages ---
 
@@ -446,6 +476,10 @@ class DeltaStore:
             raise ValueError("limit must be positive")
         if not query.strip():
             return []
+        if self.catalog_backend == "sqlite":
+            return self._decode_memories(self.catalog.search_memories(
+                self.namespace, query, limit, self.search_backend, topic, category,
+                scope, project_only, include_history))
         all_mems = self.read_memories()
         by_uid = {m.memory_uid: m for m in all_mems}
         replaced = {m.supersedes_uid for m in all_mems if m.active and m.supersedes_uid}
@@ -487,6 +521,16 @@ class DeltaStore:
             raise ValueError("limit must be positive")
         if not 1 <= summary_chars <= 4096:
             raise ValueError("summary_chars must be between 1 and 4096")
+        if self.catalog_backend == "sqlite":
+            if query is not None:
+                selected = self.search_memories(
+                    query, limit, topic=topic, scope=scope,
+                    project_only=True, include_history=include_history)
+            else:
+                selected = self._decode_memories(self.catalog.list_memories(
+                    self.namespace, limit, topic, scope, include_history=include_history))
+            context = self._memory_presentation_context(selected)
+            return [index_record(m, context, summary_chars) for m in selected]
         all_mems = self.read_memories()
         if query is not None:
             selected = self.search_memories(query, limit, topic=topic, scope=scope,
@@ -506,6 +550,10 @@ class DeltaStore:
     @contextmanager
     def _memory_transaction(self):
         """Serialize local read/modify/write memory additions across processes."""
+        if self.catalog_backend == "sqlite":
+            with self.catalog.transaction():
+                yield
+            return
         if self.catalog_backend == "deltacat":
             # This backend uses its own storage API, not a local lock file.
             yield
@@ -524,10 +572,10 @@ class DeltaStore:
     def add_memory(self, memory: Memory) -> Memory:
         """Append an unnamed/type-specific memory using the shared write lock."""
         with self._memory_transaction():
-            memories = self.read_memories()
+            memories = [] if self.catalog_backend == "sqlite" else self.read_memories()
             memory.id = self._next_id("memories")
             memories.append(memory)
-            self.write_memories(memories)
+            self._persist_memory(memory, memories)
         return memory
 
     def read_project_memories(self) -> List[Memory]:
@@ -561,7 +609,8 @@ class DeltaStore:
             raise ValueError("Unknown change_kind")
         if change_kind == "correction" and (not reason or not source or not verified_at):
             raise ValueError("A correction requires reason, source, and verified_at")
-        mems = self.read_memories()
+        mems = (self._decode_memories(self.catalog.edit_context(self.namespace, name, supersedes))
+                if self.catalog_backend == "sqlite" else self.read_memories())
         previous = self.recall_memory(supersedes) if supersedes else None
         if supersedes and previous is None:
             raise ValueError(f"No memory matches supersedes reference '{supersedes}'")
@@ -607,7 +656,7 @@ class DeltaStore:
                             cursor = by_uid.get(cursor.supersedes_uid)
                         m.supersedes_uid = previous.memory_uid
                     m.reinforcement_count += 1
-                    self.write_memories(mems)
+                    self._persist_memory(m, mems)
                     return m
         if change_kind != "update":
             raise ValueError("Correction/state transition requires an existing memory")
@@ -629,7 +678,7 @@ class DeltaStore:
             verification_state="verified" if verified_at else "unknown",
         )
         mems.append(m)
-        self.write_memories(mems)
+        self._persist_memory(m, mems)
         return m
 
     def revise_memory(self, reference, content=None, **metadata):
@@ -649,10 +698,14 @@ class DeltaStore:
         if memory is None:
             raise ValueError(f"No memory matches '{reference}'")
         return {"memory_uid": memory.memory_uid, "history": memory.history,
-                "current": memory_record(memory, self.read_memories())}
+                "current": memory_record(memory, self._memory_presentation_context([memory]))}
 
     def recall_by_name(self, name: str) -> Optional[Memory]:
         """Recall a named project memory."""
+        if self.catalog_backend == "sqlite":
+            matches = self._decode_memories(self.catalog.memory_rows(
+                self.namespace, "active=1 AND name=?", (name,)))
+            return self._unique_memory(matches, name)
         matches = [m for m in self.read_memories() if m.active and m.name == name]
         return self._unique_memory(matches, name)
 
@@ -665,6 +718,9 @@ class DeltaStore:
 
     def recall_memory(self, reference: str) -> Optional[Memory]:
         """Recall by name, stable handle, or unambiguous legacy integer ID."""
+        if self.catalog_backend == "sqlite":
+            matches = self._decode_memories(self.catalog.recall_rows(self.namespace, reference))
+            return self._unique_memory(matches, reference)
         mems = self.read_memories()
         named = [m for m in mems if m.active and m.name == reference]
         if named:
@@ -685,8 +741,8 @@ class DeltaStore:
         if query is not None:
             if max_chars < 1:
                 raise ValueError("max_chars must be positive")
-            all_mems = self.read_memories()
             selected = self.search_memories(query, limit, topic=topic, scope=scope, project_only=True)
+            all_mems = self._memory_presentation_context(selected)
             blocks = [render_memory(m, all_mems) for m in selected]
             text = "\n\n".join(blocks)
             marker = "\n[Context truncated; recall selected handles for full evidence.]"
@@ -697,6 +753,15 @@ class DeltaStore:
             raise ValueError("limit and max_chars must be positive")
         if not session_id:
             return ""
+        if self.catalog_backend == "sqlite":
+            selected = self._decode_memories(self.catalog.list_memories(
+                self.namespace, limit, session_id=session_id))
+            all_mems = self._memory_presentation_context(selected)
+            text = "\n\n".join(render_memory(m, all_mems) for m in selected)
+            marker = "\n[Context truncated; recall selected handles for full evidence.]"
+            if len(text) > max_chars:
+                return (text[:max(0, max_chars - len(marker))] + marker)[:max_chars]
+            return text
         all_mems = self.read_memories()
         replaced = {m.supersedes_uid for m in all_mems if m.active}
         selected = [m for m in all_mems

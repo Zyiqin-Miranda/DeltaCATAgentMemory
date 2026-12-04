@@ -118,7 +118,7 @@ def dcam_recall_memory(name: str) -> str:
     """Recall by name or stable handle, with provenance and freshness warnings."""
     m = _store.recall_memory(name)
     if m:
-        return render_memory(m, _store.read_memories())
+        return render_memory(m, _store._memory_presentation_context([m]))
     return f"No memory matching '{name}'"
 
 
@@ -132,7 +132,7 @@ def dcam_search_memories(query: str, limit: int = 1000,
                                     scope=scope, include_history=include_history)
     if not results:
         return f"No memories matching '{query}'"
-    mems = _store.read_memories()
+    mems = _store._memory_presentation_context(results)
     lines = [render_memory(m, mems, preview=200) for m in results]
     return "\n".join(lines)
 

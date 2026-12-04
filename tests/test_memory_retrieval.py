@@ -12,7 +12,7 @@ from dcam.models import Memory
 from dcam.store import DeltaStore
 
 
-@pytest.fixture(params=["local", "delta", "branch", "project"])
+@pytest.fixture(params=["local", "sqlite", "delta", "branch", "project"])
 def store(tmp_path, monkeypatch, request):
     monkeypatch.setattr("dcam.project.is_project_root", lambda path: request.param == "project")
     backend = "local" if request.param == "project" else request.param

@@ -102,6 +102,12 @@ To see which root the CLI is using right now:
 PROJECT_GITIGNORE = """# Local-only DCAM tables (large, ephemeral, may contain debugging chatter).
 tables/
 
+# Local SQLite database and transaction sidecars.
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
 # Working files for the search backend, etc.
 .cache/
 *.tmp

@@ -363,7 +363,27 @@ for the command reference.
 
 ## Storage Backends
 
-dcam supports three storage backends:
+dcam supports local, SQLite, delta, branch, and optional DeltaCAT storage backends.
+
+### SQLite (local transactions and indexed memory)
+
+```bash
+dcam --catalog sqlite memory add "Project decision" --name decision
+dcam --catalog sqlite memory index decision --limit 5 --json
+dcam --catalog sqlite serve
+```
+
+Stores records in `<root>/dcam.sqlite3`, with transactional memory revisions,
+indexed recall and persistent FTS5 search. Existing backends remain available;
+SQLite is opt-in. To import an existing local store into an empty SQLite namespace:
+
+```bash
+dcam --catalog sqlite --root .dcam storage migrate --from-root .dcam --json
+```
+
+Stop source writers first. The import verifies records and leaves source files
+unchanged. See [SQLite storage and migration](docs/SQLITE_BACKEND.md) for backend
+selection, concurrency, search ranking, and JSON/Git behavior.
 
 ### Local (default)
 

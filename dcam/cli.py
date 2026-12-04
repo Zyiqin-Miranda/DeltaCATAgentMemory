@@ -382,7 +382,7 @@ def cmd_memory_history(args):
 
 
 def _print_memories(store, mems, args):
-    all_mems = store.read_memories()
+    all_mems = store._memory_presentation_context(mems)
     if args.json:
         print(json.dumps({
             "store": store_record(store),
@@ -430,10 +430,10 @@ def cmd_memory_recall(args):
         elif args.json:
             print(json.dumps({
                 "store": store_record(store),
-                "memory": memory_record(m, store.read_memories(), args.stale_after_days),
+                "memory": memory_record(m, store._memory_presentation_context([m]), args.stale_after_days),
             }, indent=2))
         else:
-            print(render_memory(m, store.read_memories(), args.stale_after_days))
+            print(render_memory(m, store._memory_presentation_context([m]), args.stale_after_days))
     else:
         print(f"No memory matching '{args.name}'", file=sys.stderr)
         sys.exit(1)
@@ -479,6 +479,26 @@ def cmd_serve(args):
         args.namespace, args.search_backend, args.catalog,
         getattr(args, "branch", "main"), getattr(args, "root", None))
     mcp_server.run_server()
+
+
+def cmd_storage_migrate(args):
+    from dcam.migration import migrate_to_sqlite
+    import sqlite3
+    try:
+        store = get_store(args.namespace, args.search_backend, args.catalog,
+                          args.branch, args.root)
+        report = migrate_to_sqlite(
+            store, args.from_root, args.from_catalog,
+            args.from_namespace, args.from_branch)
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        count = sum(report["tables"].values())
+        print(f"Migrated and verified {count} rows in {len(report['tables'])} tables "
+              f"to {store.catalog.path} (namespace {store.namespace})")
 
 
 def cmd_doctor(args):
@@ -2173,8 +2193,8 @@ def main():
     p.add_argument("--namespace", default="dcam")
     p.add_argument("--search-backend", default="bm25", choices=["bm25", "substring"],
                    help="Search algorithm (default: bm25)")
-    p.add_argument("--catalog", default="local", choices=["local", "delta", "branch", "deltacat"],
-                   help="Storage backend: local, delta, branch (branched delta), or deltacat")
+    p.add_argument("--catalog", default="local", choices=["local", "sqlite", "delta", "branch", "deltacat"],
+                   help="Storage backend: local, sqlite, delta, branch (branched delta), or deltacat")
     p.add_argument("--branch", default="main",
                    help="Branch name for branch backend (default: main)")
     p.add_argument("--root", default=None,
@@ -2184,6 +2204,16 @@ def main():
 
     sub.add_parser("init")
     sub.add_parser("status")
+
+    storage_p = sub.add_parser("storage", help="Storage migration")
+    storage_sub = storage_p.add_subparsers(dest="storage_cmd")
+    migrate_p = storage_sub.add_parser(
+        "migrate", help="Copy an existing store into an empty SQLite namespace; stop source writers first")
+    migrate_p.add_argument("--from-root", required=True, help="Existing DCAM storage root")
+    migrate_p.add_argument("--from-catalog", default="local", choices=["local", "delta", "branch"])
+    migrate_p.add_argument("--from-namespace", default=None)
+    migrate_p.add_argument("--from-branch", default="main")
+    migrate_p.add_argument("--json", action="store_true")
 
     # Project (committable, .dcam/) subcommands
     proj_p = sub.add_parser("project",
@@ -2695,7 +2725,10 @@ def main():
             "orchestrate": cmd_orchestrate, "serve": cmd_serve,
             "doctor": cmd_doctor, "manager-loop": cmd_manager_loop}
 
-    if args.command == "chat":
+    if args.command == "storage":
+        {"migrate": cmd_storage_migrate}.get(
+            args.storage_cmd, lambda _: storage_p.print_help())(args)
+    elif args.command == "chat":
         {"start": cmd_chat_start, "end": cmd_chat_end, "list": cmd_chat_list,
          "recall": cmd_chat_recall, "search": cmd_chat_search,
          "enter": cmd_chat_enter}.get(args.chat_cmd, lambda _: chat_p.print_help())(args)
